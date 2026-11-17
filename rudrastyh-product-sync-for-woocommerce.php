@@ -1,10 +1,10 @@
 <?php
 /*
- Plugin name: Simple Product Sync for WooCommerce
+ Plugin name: Product Sync for WooCommerce
  Description: Allows you to sync products between standalone stores via the WooCommerce REST API
  Author: Misha Rudrastyh
  Author URI: https://rudrastyh.com
- Version: 1.4
+ Version: 1.5
  Requires Plugins: woocommerce
  Text domain: rudrastyh-product-sync-for-woocommerce
  License: GPL v2 or later
@@ -64,6 +64,7 @@ class PSFW_Product_Sync {
 
 		add_action( 'admin_menu', array( $this, 'metabox' ) );
 		add_action( 'save_post', array( $this, 'save' ), 9999, 2 );
+		add_action( 'before_delete_post', array( $this, 'delete_synced_product' ), 10, 2 );
 	}
 
 	private function is_localhost_url( $url ) {
@@ -153,7 +154,7 @@ class PSFW_Product_Sync {
 		$stores = $this->get_stores();
 		// before adding a new one let's check if it is already in the list
 		if( count( $stores ) > 0 ) {
-			wp_send_json_error( new WP_Error( 'pro_required', sprintf( __( 'Only one store is supported in the free version of the plugin. If you need to add more stores, please consider upgrading to the <a href="%s">PRO version</a>.', 'rudrastyh-product-sync-for-woocommerce' ), 'https://rudrastyh.com/plugins/simple-wordpress-crossposting' ) ) );
+			wp_send_json_error( new WP_Error( 'pro_required', sprintf( __( 'Only one store is supported in the free version of the plugin. If you need to add more stores, please consider upgrading to the <a href="%s">Pro version</a>.', 'rudrastyh-product-sync-for-woocommerce' ), 'https://rudrastyh.com/plugins/simple-wordpress-crossposting' ) ) );
 		}
 
 		$not_added_err = new WP_Error(
@@ -695,6 +696,38 @@ class PSFW_Product_Sync {
 
 	}
 
+	/** Delete destination copies when a source product is permanently deleted. */
+	public function delete_synced_product( $post_id, $post ) {
+
+		if ( ! $post || 'product' !== $post->post_type || 'yes' !== get_option( '_psfw_handle_deletion' ) ) {
+			return;
+		}
+
+		$product = wc_get_product( $post_id );
+		if ( ! $product || ! $product->get_sku() ) {
+			return;
+		}
+
+		$wc_logger = wc_get_logger();
+		foreach ( $this->get_stores() as $store ) {
+			$store_id = $this->get_store_id( $store );
+			if ( ! get_post_meta( $post_id, self::META_KEY . $store_id, true ) ) {
+				continue;
+			}
+
+			try {
+				$woocommerce = new Client( $store['url'], $store['consumer_key'], $store['consumer_secret'], array( 'version' => 'wc/v3', 'timeout' => 30 ) );
+				$remote_product_id = $this->is_synced_product( $product, $store, $woocommerce );
+				if ( $remote_product_id ) {
+					$woocommerce->delete( "products/{$remote_product_id}", array( 'force' => true ) );
+					$wc_logger->debug( sprintf( __( 'The synced copy of product %s has been deleted.', 'rudrastyh-product-sync-for-woocommerce' ), $product->get_name() ), array( 'source' => 'product-sync' ) );
+				}
+			} catch ( Exception $error ) {
+				$wc_logger->error( $error->getMessage(), array( 'source' => 'product-sync' ) );
+			}
+		}
+	}
+
 	public function is_synced_product( $product, $store, $woocommerce ) {
 
 		$product_sku = $product->get_sku();
@@ -809,10 +842,10 @@ class PSFW_Product_Sync {
 			if( $variations2 ) {
 				foreach( $variations2 as $variation2 ) {
 
-					$sku = isset( $variation2[ 'sku' ] ) && $variation2[ 'sku' ] ? $variation2[ 'sku' ] : '';
+					$sku = isset( $variation2->sku ) && $variation2->sku ? $variation2->sku : '';
 					if( $sku && isset( $variations1[ $sku ] ) ) {
 						// $variation[ current variation ID ] == remote variation ID
-						$variations[ $variations1[ $sku ] ] = $variation2[ 'id' ];
+						$variations[ $variations1[ $sku ] ] = $variation2->id;
 						continue;
 					}
 
@@ -892,6 +925,7 @@ class PSFW_Product_Sync {
 
 			$product_data = $this->add_images( $product_data, $product, $store, $excluded );
 			$product_data = $this->add_attributes( $product_data, $product, $store, $woocommerce, $excluded );
+			$product_data = $this->add_product_taxonomies( $product_data, $product, $store, $woocommerce, $excluded );
 			$product_data = $this->add_linked_products( $product_data, $product, $store, $woocommerce, $excluded );
 
 			$product_data = $this->clean_excluded_fields( $product_data, $excluded );
@@ -1035,8 +1069,14 @@ class PSFW_Product_Sync {
 		$image = array();
 		$wc_logger = wc_get_logger();
 
+		// WooCommerce treats the first item in "images" as the featured image.
+		// Leave the whole image payload untouched if the featured image is excluded.
+		if ( in_array( 'image_id', $excluded, true ) ) {
+			return $data;
+		}
+
 		// featured image
-		if( ! in_array( 'image_id', $excluded ) && ( $featured_image_id = get_post_meta( $product->get_id(), '_thumbnail_id', true ) ) ) {
+		if( $featured_image_id = get_post_meta( $product->get_id(), '_thumbnail_id', true ) ) {
 			if( $synced_image_id = $this->is_synced_image( $featured_image_id, $store ) ) {
 				$image = array( 'id' => (int) $synced_image_id );
 			} else {
@@ -1059,7 +1099,14 @@ class PSFW_Product_Sync {
 
 		// if it is a variable product, we are ready to return the data
 		if( 'variation' === $product->get_type() ) {
-			$data[ 'image' ] = $image;
+			if ( $image ) {
+				$data[ 'image' ] = $image;
+			}
+			return $data;
+		}
+
+		// Avoid an empty first image and prevent a gallery image from taking its place.
+		if ( ! $image ) {
 			return $data;
 		}
 
@@ -1124,6 +1171,96 @@ class PSFW_Product_Sync {
 
 		return $data;
 
+	}
+
+	/** Find or create a destination taxonomy term by its stable slug. */
+	public function get_synced_term_id( $term_id, $taxonomy, $endpoint, $store, $woocommerce ) {
+
+		$term = get_term( $term_id, $taxonomy );
+		if ( ! $term || is_wp_error( $term ) ) {
+			return 0;
+		}
+
+		$cache_key = '_psfw_term_' . md5( untrailingslashit( $store['url'] ) ) . '_' . sanitize_key( $taxonomy ) . '_' . md5( $term->slug );
+		$cached_id = get_transient( $cache_key );
+		if ( false !== $cached_id ) {
+			return (int) $cached_id;
+		}
+
+		$logger = wc_get_logger();
+		try {
+			$matches = $woocommerce->get( $endpoint, array( 'slug' => $term->slug ) );
+			if ( ! empty( $matches ) ) {
+				$remote_id = (int) $matches[0]->id;
+				set_transient( $cache_key, $remote_id, DAY_IN_SECONDS );
+				return $remote_id;
+			}
+
+			$term_data = array( 'name' => $term->name, 'slug' => $term->slug );
+			if ( 'product_cat' === $taxonomy && $term->parent ) {
+				$parent_id = $this->get_synced_term_id( $term->parent, $taxonomy, $endpoint, $store, $woocommerce );
+				if ( $parent_id ) {
+					$term_data['parent'] = $parent_id;
+				}
+			}
+
+			$created = $woocommerce->post( $endpoint, $term_data );
+			$remote_id = isset( $created->id ) ? (int) $created->id : 0;
+			if ( $remote_id ) {
+				set_transient( $cache_key, $remote_id, DAY_IN_SECONDS );
+			}
+			return $remote_id;
+		} catch ( Exception $error ) {
+			$logger->error(
+				sprintf( __( 'Could not sync the %1$s term "%2$s" to %3$s: %4$s', 'rudrastyh-product-sync-for-woocommerce' ), $taxonomy, $term->name, $store['url'], $error->getMessage() ),
+				array( 'source' => 'product-sync' )
+			);
+			return false;
+		}
+	}
+
+	public function get_synced_term_ids( $term_ids, $taxonomy, $endpoint, $store, $woocommerce ) {
+
+		$synced_ids = array();
+		foreach ( $term_ids as $term_id ) {
+			$synced_id = $this->get_synced_term_id( $term_id, $taxonomy, $endpoint, $store, $woocommerce );
+			if ( false === $synced_id ) {
+				return false;
+			}
+			if ( $synced_id ) {
+				$synced_ids[] = $synced_id;
+			}
+		}
+		return $synced_ids;
+	}
+
+	public function add_product_taxonomies( $product_data, $product, $store, $woocommerce, $excluded = array() ) {
+
+		if ( ! in_array( 'category_ids', $excluded, true ) ) {
+			$category_ids = $this->get_synced_term_ids( $product->get_category_ids(), 'product_cat', 'products/categories', $store, $woocommerce );
+			if ( false !== $category_ids ) {
+				$product_data['categories'] = array_map( function ( $id ) { return array( 'id' => $id ); }, $category_ids );
+			}
+		}
+
+		if ( ! in_array( 'tag_ids', $excluded, true ) ) {
+			$tag_ids = $this->get_synced_term_ids( $product->get_tag_ids(), 'product_tag', 'products/tags', $store, $woocommerce );
+			if ( false !== $tag_ids ) {
+				$product_data['tags'] = array_map( function ( $id ) { return array( 'id' => $id ); }, $tag_ids );
+			}
+		}
+
+		if ( ! in_array( 'brand_ids', $excluded, true ) && taxonomy_exists( 'product_brand' ) ) {
+			$brand_ids = wp_get_object_terms( $product->get_id(), 'product_brand', array( 'fields' => 'ids' ) );
+			if ( ! is_wp_error( $brand_ids ) ) {
+				$synced_brand_ids = $this->get_synced_term_ids( $brand_ids, 'product_brand', 'products/brands', $store, $woocommerce );
+				if ( false !== $synced_brand_ids ) {
+					$product_data['brands'] = array_map( function ( $id ) { return array( 'id' => $id ); }, $synced_brand_ids );
+				}
+			}
+		}
+
+		return $product_data;
 	}
 
 	public function add_linked_products( $product_data, $product, $store, $woocommerce, $excluded = array() ) {
