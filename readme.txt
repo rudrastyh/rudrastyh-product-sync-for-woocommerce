@@ -3,7 +3,7 @@ Contributors: rudrastyh
 Tags: woocommerce, woocommerce products, product sync, product management
 Requires at least: 5.8
 Tested up to: 7.2
-Stable tag: 1.5
+Stable tag: 2.0
 Requires PHP: 7.3
 License: GPLv2 or later
 License URI: http://www.gnu.org/licenses/gpl-2.0.html
@@ -65,7 +65,7 @@ Integrations with all popular WordPress plugins and themes are available in the 
 Though the Product Sync for WooCommerce plugin allows you to sync product stock information as well, it only happens when you update a product manually via the WordPress administration area. If you need a complete inventory sync solution, take a look at the [Inventory Sync for WooCommerce](https://wordpress.org/plugins/inventory-sync-for-woocommerce/) plugin. Needless to say, these two plugins have perfect compatibility with each other.
 
 ### Need Help?
-If you are faced with any type of issue while using the media folders plugin or if you have an improvement suggestion, please [visit the support forum](https://wordpress.org/support/plugin/rudrastyh-product-sync-for-woocommerce/), and I will help you ASAP.
+If you are faced with any type of issue while using the product sync plugin or if you have an improvement suggestion, please [visit the support forum](https://wordpress.org/support/plugin/rudrastyh-product-sync-for-woocommerce/), and I will help you ASAP.
 
 
 == Installation ==
@@ -102,6 +102,9 @@ Yes, but this feature is only available in the Pro version of the plugin.
 4. Select the stores to which you want to sync this product.
 
 == Changelog ==
+
+= 2.0 =
+* Added: The plugin now can sync products between stores within the same WordPress Multisite network
 
 = 1.5 =
 * Added: Product brands added to a product can now be synced along with categories and tags (product brands with the same slugs must exist on target stores)

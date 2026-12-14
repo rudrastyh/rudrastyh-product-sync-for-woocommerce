@@ -4,7 +4,7 @@
  Description: Allows you to sync products between standalone stores via the WooCommerce REST API
  Author: Misha Rudrastyh
  Author URI: https://rudrastyh.com
- Version: 1.5
+ Version: 2.0
  Requires Plugins: woocommerce
  Text domain: rudrastyh-product-sync-for-woocommerce
  License: GPL v2 or later
@@ -58,6 +58,8 @@ class PSFW_Product_Sync {
 		// Stores tab
 		add_action( 'admin_enqueue_scripts', array( $this, 'scripts' ) );
 		add_action( 'wp_ajax_psfw_addstore', array( $this, 'add_store' ) );
+		add_action( 'wp_ajax_psfw_addstorewpmu', array( $this, 'add_store_wpmu' ) );
+		add_action( 'wp_ajax_psfw_getstoreswpmu', array( $this, 'get_stores_async_wpmu' ) );
 		add_action( 'wp_ajax_psfw_removestore', array( $this, 'remove_store' ) );
 		// action links
 		add_filter( 'plugin_action_links', array( $this, 'settings_link' ), 10, 2 );
@@ -65,6 +67,7 @@ class PSFW_Product_Sync {
 		add_action( 'admin_menu', array( $this, 'metabox' ) );
 		add_action( 'save_post', array( $this, 'save' ), 9999, 2 );
 		add_action( 'before_delete_post', array( $this, 'delete_synced_product' ), 10, 2 );
+		add_action( 'admin_notices', array( $this, 'sync_admin_notice' ) );
 	}
 
 	private function is_localhost_url( $url ) {
@@ -140,11 +143,17 @@ class PSFW_Product_Sync {
 	public function add_store() {
 
 		check_ajax_referer( 'stores-actions-' . get_current_user_id() );
+		if ( ! current_user_can( 'manage_woocommerce' ) ) {
+			wp_send_json_error( new WP_Error( 'forbidden', __( 'You are not allowed to manage connected stores.', 'rudrastyh-product-sync-for-woocommerce' ) ) );
+		}
 
 		// url in both cases
 		$url = ! empty( $_POST[ 'url' ] ) ? untrailingslashit( sanitize_url( wp_unslash( $_POST[ 'url' ] ) ) ) : '';
 		$consumer_key = ! empty( $_POST[ 'consumer_key' ] ) ? sanitize_text_field( wp_unslash( $_POST[ 'consumer_key' ] ) ) : '';
 		$consumer_secret = ! empty( $_POST[ 'consumer_secret' ] ) ? sanitize_text_field( wp_unslash( $_POST[ 'consumer_secret' ] ) ) : '';
+		if( is_multisite() && empty( $_POST['standalone'] ) ) {
+			wp_send_json_error( new WP_Error( 'invalid_store_type', __( 'Please select a store within the network or choose an external store.', 'rudrastyh-product-sync-for-woocommerce' ) ) );
+		}
 
 		// validate required fields
 		if( ! $url || ! $consumer_key || ! $consumer_secret ) {
@@ -218,14 +227,56 @@ class PSFW_Product_Sync {
 		die;
 	}
 
+	// Add a store from the current multisite network.
+	public function add_store_wpmu() {
+		check_ajax_referer( 'stores-actions-' . get_current_user_id() );
+		if ( ! current_user_can( 'manage_woocommerce' ) || ! is_multisite() ) {
+			wp_send_json_error( new WP_Error( 'forbidden', __( 'You are not allowed to add this store.', 'rudrastyh-product-sync-for-woocommerce' ) ) );
+		}
+		$stores = $this->get_stores();
+		if ( ! empty( $stores ) ) {
+			wp_send_json_error( new WP_Error( 'pro_required', sprintf( __( 'Only one store is supported in the free version of the plugin. If you need to add more stores, please consider upgrading to the <a href="%s">Pro version</a>.', 'rudrastyh-product-sync-for-woocommerce' ), 'https://rudrastyh.com/plugins/simple-wordpress-crossposting' ) ) );
+		}
+		$blog_id = isset( $_POST['new_blog_id'] ) ? absint( $_POST['new_blog_id'] ) : 0;
+		if ( ! $blog_id || $blog_id === get_current_blog_id() || ! get_site( $blog_id ) ) {
+			wp_send_json_error( new WP_Error( 'invalid_site', __( 'Please select a valid store in this network.', 'rudrastyh-product-sync-for-woocommerce' ) ) );
+		}
+		$store = array( 'blog_id' => $blog_id, 'url' => get_blog_option( $blog_id, 'siteurl' ), 'name' => get_blog_option( $blog_id, 'blogname' ) );
+		if ( ! $store['url'] ) {
+			wp_send_json_error( new WP_Error( 'invalid_site', __( 'The selected store could not be found.', 'rudrastyh-product-sync-for-woocommerce' ) ) );
+		}
+		$stores[] = $store;
+		update_option( '_psfw_stores', $stores );
+		wp_send_json_success( array( 'message' => __( 'Store added.', 'rudrastyh-product-sync-for-woocommerce' ), 'tr' => $this->store_tr( $store ) ) );
+	}
+
+	public function get_stores_async_wpmu() {
+		check_ajax_referer( 'stores-actions-' . get_current_user_id() );
+		if ( ! current_user_can( 'manage_woocommerce' ) || ! is_multisite() ) {
+			wp_send_json_error( array() );
+		}
+		$search = isset( $_GET['q'] ) ? sanitize_text_field( wp_unslash( $_GET['q'] ) ) : '';
+		$results = array();
+		$sites = get_sites( array( 'search' => $search, 'site__not_in' => array( get_current_blog_id() ), 'archived' => 0, 'deleted' => 0, 'spam' => 0, 'number' => 50 ) );
+		foreach ( $sites as $site ) {
+			$results[] = array( 'id' => (int) $site->blog_id, 'text' => get_blog_option( $site->blog_id, 'blogname' ) );
+		}
+		wp_send_json_success( $results );
+	}
+
 	// remove store
 	public function remove_store() {
 
 		check_ajax_referer( 'stores-actions-' . get_current_user_id() );
+		if ( ! current_user_can( 'manage_woocommerce' ) ) {
+			wp_send_json_error( new WP_Error( 'forbidden', __( 'You are not allowed to manage connected stores.', 'rudrastyh-product-sync-for-woocommerce' ) ) );
+		}
 
 		$stores = $this->get_stores();
 
-		$stores = array_filter( $stores, function( $store ) {
+		$blog_id = isset( $_POST['blog_id'] ) ? absint( $_POST['blog_id'] ) : 0;
+		$stores = array_filter( $stores, function( $store ) use ( $blog_id ) {
+			if ( $blog_id ) return (int) ( $store['blog_id'] ?? 0 ) !== $blog_id;
 			$url = isset( $_POST[ 'url' ] ) ? str_replace( array( 'https://', 'http://' ), '', sanitize_url( wp_unslash( $_POST[ 'url' ] ) ) ) : '';
 			return $url !== str_replace( array( 'https://', 'http://' ), '', $store[ 'url' ] );
 		} );
@@ -238,6 +289,14 @@ class PSFW_Product_Sync {
 			)
 		);
 
+	}
+
+	private function store_tr( $store ) {
+		$blog_id = isset( $store['blog_id'] ) ? (int) $store['blog_id'] : 0;
+		$url = isset( $store['url'] ) ? $store['url'] : '';
+		$name = isset( $store['name'] ) && $store['name'] ? $store['name'] : '–';
+		$remove_data = $blog_id ? ' data-blog-id="' . esc_attr( $blog_id ) . '"' : '';
+		return '<tr class="psfw-store"><td>' . esc_html( $name ) . '</td><td>' . esc_html( preg_replace( '#^https?://#', '', $url ) ) . '</td><td><button' . $remove_data . ' class="components-button is-secondary psfw-remove-store is-compact">' . esc_html__( 'Remove this store', 'rudrastyh-product-sync-for-woocommerce' ) . '</button></td></tr>';
 	}
 
 	// settings tab
@@ -306,6 +365,16 @@ class PSFW_Product_Sync {
 
 				<!-- add store form -->
 				<div class="psfw-add-store form-wrap">
+					<?php if ( is_multisite() ) : ?>
+						<div class="form-field">
+							<label><input type="checkbox" id="psfw_standalone_store" /> <?php esc_html_e( 'Store is located outside this multisite network', 'rudrastyh-product-sync-for-woocommerce' ) ?></label>
+						</div>
+						<div class="psfw-network-store">
+							<div class="form-field"><select id="psfw_new_blog_id" class="psfw-select-site" data-site-not-in="<?php echo esc_attr( get_current_blog_id() ); ?>" data-placeholder="<?php esc_attr_e( 'Select a store...', 'rudrastyh-product-sync-for-woocommerce' ); ?>"></select></div>
+							<button type="button" id="psfw_add_network_store" class="components-button is-primary is-compact"><?php esc_html_e( 'Add store', 'rudrastyh-product-sync-for-woocommerce' ) ?></button>
+						</div>
+					<?php endif; ?>
+					<div class="psfw-standalone-store"<?php echo is_multisite() ? ' style="display:none"' : ''; ?>>
 					<div>
 						<div class="form-field">
 							<label for="store_url"><?php esc_html_e( 'Store URL', 'rudrastyh-product-sync-for-woocommerce' ) ?></label>
@@ -321,6 +390,7 @@ class PSFW_Product_Sync {
 							<input type="text" size="35" id="consumer_secret" name="consumer_secret" class="input" aria-required="true" placeholder="cs_" />
 						</div>
 						<button type="button" id="psfw_add_new_store" disabled class="components-button is-primary is-compact"><?php esc_html_e( 'Add store', 'rudrastyh-product-sync-for-woocommerce' ) ?></button>
+					</div>
 					</div>
 				</div>
 				<!-- notices -->
@@ -343,11 +413,7 @@ class PSFW_Product_Sync {
 								if( $stores ) {
 									foreach( $stores as $store ) {
 										?>
-											<tr class="psfw-store">
-												<td><?php echo isset( $store[ 'name' ] ) && $store[ 'name' ] ? esc_html( $store[ 'name' ] ) : '&ndash;' ?></td>
-												<td><?php echo esc_html( str_replace( array( 'https://', 'http://' ), '', $store[ 'url' ] ) ) ?></td>
-												<td><button class="components-button is-secondary psfw-remove-store is-compact"><?php esc_html_e( 'Remove this store', 'rudrastyh-product-sync-for-woocommerce' ) ?></button></td>
-											</tr>
+											<?php echo $this->store_tr( $store ); ?>
 										<?php
 									}
 								} else {
@@ -672,28 +738,55 @@ class PSFW_Product_Sync {
 			$nonce = isset( $_POST[ 'psfw_custom_nonce' ] ) ? sanitize_text_field( wp_unslash( $_POST[ 'psfw_custom_nonce' ] ) ) : '';
 
 			if( wp_verify_nonce( $nonce, 'psfw-metabox-check' ) ) {
+				$product = wc_get_product( $post_id );
+				$has_sku = $product && '' !== trim( (string) $product->get_sku() );
 				foreach( $allowed_stores as $store ) {
 					$id = $this->get_store_id( $store ); // we get it from url you know
 					if( isset( $_POST[ self::META_KEY . $id ] ) && $_POST[ self::META_KEY . $id ] ) {
-						$stores[] = $store;
-						update_post_meta( $post_id, self::META_KEY . $id, true );
+						if ( $has_sku ) {
+							$stores[] = $store;
+							update_post_meta( $post_id, self::META_KEY . $id, true );
+						} else {
+							update_post_meta( $post_id, self::META_KEY . $id, false );
+							$this->queue_sync_notice();
+						}
 					} else {
 						update_post_meta( $post_id, self::META_KEY . $id, false );
 					}
 				}
 			} else {
+				$product = wc_get_product( $post_id );
+				$has_sku = $product && '' !== trim( (string) $product->get_sku() );
 				foreach( $allowed_stores as $store ) {
-					if( true == get_post_meta( $post_id, self::META_KEY . $this->get_store_id( $store ), true ) ) {
+					if( true == get_post_meta( $post_id, self::META_KEY . $this->get_store_id( $store ), true ) && $has_sku ) {
 						$stores[] = $store;
+					} elseif ( ! $has_sku && true == get_post_meta( $post_id, self::META_KEY . $this->get_store_id( $store ), true ) ) {
+						update_post_meta( $post_id, self::META_KEY . $this->get_store_id( $store ), false );
+						$this->queue_sync_notice();
 					}
 				}
 			}
 
 
-			$this->sync_product( $post_id, $stores );
+			if ( ! empty( $stores[0]['blog_id'] ) ) {
+				$this->sync_product_wpmu( $post_id, $stores[0] );
+			} else {
+				$this->sync_product( $post_id, $stores );
+			}
 
 		}
 
+	}
+
+	private function queue_sync_notice() {
+		set_transient( 'psfw_sync_sku_notice_' . get_current_user_id(), true, 2 * MINUTE_IN_SECONDS );
+	}
+
+	public function sync_admin_notice() {
+		$screen = get_current_screen();
+		if ( ! $screen || ! in_array( $screen->id, array( 'product', 'edit-product' ), true ) || ! get_transient( 'psfw_sync_sku_notice_' . get_current_user_id() ) ) return;
+		delete_transient( 'psfw_sync_sku_notice_' . get_current_user_id() );
+		printf( '<div class="notice notice-warning is-dismissible"><p>%s</p></div>', esc_html__( 'This product was not synced because it has no SKU. Add an SKU and save the product to sync it.', 'rudrastyh-product-sync-for-woocommerce' ) );
 	}
 
 	/** Delete destination copies when a source product is permanently deleted. */
@@ -708,24 +801,329 @@ class PSFW_Product_Sync {
 			return;
 		}
 
-		$wc_logger = wc_get_logger();
 		foreach ( $this->get_stores() as $store ) {
 			$store_id = $this->get_store_id( $store );
 			if ( ! get_post_meta( $post_id, self::META_KEY . $store_id, true ) ) {
 				continue;
 			}
 
+			if ( ! empty( $store['blog_id'] ) ) {
+				$this->delete_synced_product_wpmu( $product, $store );
+				continue;
+			}
 			try {
 				$woocommerce = new Client( $store['url'], $store['consumer_key'], $store['consumer_secret'], array( 'version' => 'wc/v3', 'timeout' => 30 ) );
 				$remote_product_id = $this->is_synced_product( $product, $store, $woocommerce );
 				if ( $remote_product_id ) {
 					$woocommerce->delete( "products/{$remote_product_id}", array( 'force' => true ) );
-					$wc_logger->debug( sprintf( __( 'The synced copy of product %s has been deleted.', 'rudrastyh-product-sync-for-woocommerce' ), $product->get_name() ), array( 'source' => 'product-sync' ) );
 				}
-			} catch ( Exception $error ) {
-				$wc_logger->error( $error->getMessage(), array( 'source' => 'product-sync' ) );
+			} catch ( Exception $error ) {}
+		}
+	}
+
+	/** Sync a product to another site in this multisite network using WooCommerce CRUD. */
+	public function sync_product_wpmu( $product_id, $store ) {
+		$source = wc_get_product( $product_id );
+		if ( ! $source || ! $source->get_sku() || empty( $store['blog_id'] ) ) return false;
+		$store_id = $this->get_store_id( $store );
+		$excluded = (array) get_option( '_psfw_excluded_fields', array() );
+		$source_data = $this->get_wpmu_product_data( $source, $excluded );
+		$linked_skus = $this->get_wpmu_linked_skus( $source, $excluded );
+		$variation_data = array();
+		if ( $source->is_type( 'variable' ) && ! in_array( 'variations', $excluded, true ) ) {
+			foreach ( $source->get_children() as $variation_id ) {
+				$variation = wc_get_product( $variation_id );
+				if ( $variation && $variation->get_sku() ) $variation_data[] = $this->get_wpmu_product_data( $variation, $excluded );
 			}
 		}
+
+		$switched = switch_to_blog( (int) $store['blog_id'] );
+		$destination_id = 0;
+		try {
+			$matches = wc_get_products( array( 'sku' => $source->get_sku(), 'limit' => 1, 'return' => 'objects' ) );
+			$destination = $matches ? $matches[0] : $this->new_wpmu_product( $source->get_type() );
+			if ( ! $destination ) return false;
+			$this->apply_wpmu_product_data( $destination, $source_data, $excluded );
+			$destination->save();
+			$this->sync_wpmu_product_brands( $destination->get_id(), $source_data['brands'], $excluded );
+			$this->sync_wpmu_linked_products( $destination, $linked_skus, $excluded );
+			$destination_id = $destination->get_id();
+			if ( $source->is_type( 'variable' ) && $variation_data ) {
+				$this->sync_wpmu_variations( $destination, $variation_data, $excluded );
+			}
+		} finally {
+			if ( $switched ) restore_current_blog();
+		}
+		if ( $destination_id ) update_post_meta( $product_id, self::META_KEY . $store_id, true );
+		return $destination_id ? $destination_id : false;
+	}
+
+	private function new_wpmu_product( $type ) {
+		$classes = array( 'simple' => 'WC_Product_Simple', 'variable' => 'WC_Product_Variable', 'grouped' => 'WC_Product_Grouped', 'external' => 'WC_Product_External' );
+		$class = isset( $classes[ $type ] ) ? $classes[ $type ] : 'WC_Product_Simple';
+		return class_exists( $class ) ? new $class() : false;
+	}
+
+	/** Snapshot only the core data fields supported by the REST sync path. */
+	private function get_wpmu_product_data( $product, $excluded ) {
+		$data = array( 'type' => $product->get_type(), 'name' => $product->get_name(), 'slug' => $product->get_slug(), 'description' => $product->get_description(), 'short_description' => $product->get_short_description(), 'status' => $product->get_status(), 'sku' => $product->get_sku(), 'global_unique_id' => method_exists( $product, 'get_global_unique_id' ) ? $product->get_global_unique_id() : '', 'featured' => $product->get_featured(), 'catalog_visibility' => $product->get_catalog_visibility(), 'sold_individually' => $product->get_sold_individually(), 'purchase_note' => $product->get_purchase_note(), 'menu_order' => $product->get_menu_order(), 'reviews_allowed' => $product->get_reviews_allowed(), 'virtual' => $product->is_virtual(), 'downloadable' => $product->is_downloadable(), 'download_limit' => $product->get_download_limit(), 'download_expiry' => $product->get_download_expiry(), 'downloads' => array(), 'regular_price' => $product->get_regular_price(), 'sale_price' => $product->get_sale_price(), 'date_on_sale_from' => $product->get_date_on_sale_from(), 'date_on_sale_to' => $product->get_date_on_sale_to(), 'manage_stock' => $product->get_manage_stock(), 'stock_quantity' => $product->get_stock_quantity(), 'backorders' => $product->get_backorders(), 'low_stock_amount' => $product->get_low_stock_amount(), 'stock_status' => $product->get_stock_status(), 'weight' => $product->get_weight(), 'length' => $product->get_length(), 'width' => $product->get_width(), 'height' => $product->get_height(), 'shipping_class' => $product->get_shipping_class(), 'categories' => array(), 'tags' => array(), 'brands' => array(), 'attributes' => array(), 'variation_attributes' => $product->is_type( 'variation' ) ? $product->get_attributes() : array(), 'default_attributes' => $product->get_default_attributes(), 'date_created' => $product->get_date_created(), 'date_modified' => $product->get_date_modified(), 'image_data' => false, 'gallery_images' => array() );
+		foreach ( $product->is_type( 'variation' ) ? array() : $product->get_attributes() as $attribute ) {
+			$options = array();
+			foreach ( $attribute->get_options() as $option ) {
+				if ( $attribute->is_taxonomy() ) { $term = get_term( $option, $attribute->get_name() ); if ( $term && ! is_wp_error( $term ) ) $options[] = array( 'name' => $term->name, 'slug' => $term->slug ); }
+				else $options[] = $option;
+			}
+			$attribute_data = array( 'name' => $attribute->get_name(), 'options' => $options, 'position' => $attribute->get_position(), 'visible' => $attribute->get_visible(), 'variation' => $attribute->get_variation(), 'taxonomy' => $attribute->is_taxonomy() );
+			if ( $attribute->is_taxonomy() ) {
+				$source_attribute = wc_get_attribute( $attribute->get_id() );
+				$attribute_data['label'] = $source_attribute ? $source_attribute->name : wc_attribute_label( $attribute->get_name() );
+				$attribute_data['type'] = $source_attribute ? $source_attribute->type : 'select';
+				$attribute_data['orderby'] = $source_attribute ? $source_attribute->order_by : 'menu_order';
+				$attribute_data['has_archives'] = $source_attribute ? $source_attribute->has_archives : false;
+			}
+			$data['attributes'][] = $attribute_data;
+		}
+		foreach ( array( 'category_ids' => 'categories', 'tag_ids' => 'tags' ) as $field => $key ) {
+			if ( in_array( $field, $excluded, true ) ) continue;
+			$taxonomy = 'category_ids' === $field ? 'product_cat' : 'product_tag';
+			foreach ( 'category_ids' === $field ? $product->get_category_ids() : $product->get_tag_ids() as $term_id ) {
+				$term = get_term( $term_id, $taxonomy );
+				if ( $term && ! is_wp_error( $term ) ) $data[ $key ][] = array( 'name' => $term->name, 'slug' => $term->slug );
+			}
+		}
+		if ( taxonomy_exists( 'product_brand' ) && ! in_array( 'brand_ids', $excluded, true ) ) {
+			$brand_ids = wp_get_object_terms( $product->get_id(), 'product_brand', array( 'fields' => 'ids' ) );
+			if ( ! is_wp_error( $brand_ids ) ) {
+				foreach ( $brand_ids as $brand_id ) {
+					$brand = get_term( $brand_id, 'product_brand' );
+					if ( $brand && ! is_wp_error( $brand ) ) $data['brands'][] = array( 'name' => $brand->name, 'slug' => $brand->slug );
+				}
+			}
+		}
+		if ( ! in_array( 'image_id', $excluded, true ) && $product->get_image_id() ) $data['image_data'] = $this->prepare_wpmu_attachment_data( $product->get_image_id() );
+		if ( ! in_array( 'gallery_image_ids', $excluded, true ) ) foreach ( $product->get_gallery_image_ids() as $image_id ) { $image_data = $this->prepare_wpmu_attachment_data( $image_id ); if ( $image_data ) $data['gallery_images'][] = $image_data; }
+		foreach ( $product->get_downloads() as $download ) $data['downloads'][] = array( 'name' => $download->get_name(), 'file' => $download->get_file() );
+		return $data;
+	}
+
+	private function apply_wpmu_product_data( $destination, $data, $excluded ) {
+		$map = array( 'name' => 'name', 'slug' => 'slug', 'description' => 'description', 'short_description' => 'short_description', 'status' => 'status', 'sku' => 'sku', 'featured' => 'featured', 'catalog_visibility' => 'catalog_visibility', 'sold_individually' => 'sold_individually', 'purchase_note' => 'purchase_note', 'menu_order' => 'menu_order', 'reviews_allowed' => 'reviews_allowed', 'virtual' => 'virtual', 'downloadable' => 'downloadable', 'download_limit' => 'download_limit', 'download_expiry' => 'download_expiry', 'downloads' => 'downloads', 'regular_price' => 'regular_price', 'sale_price' => 'sale_price', 'date_on_sale_from' => 'date_on_sale_from', 'date_on_sale_to' => 'date_on_sale_to', 'manage_stock' => 'manage_stock', 'stock_quantity' => 'stock_quantity', 'backorders' => 'backorders', 'low_stock_amount' => 'low_stock_amount', 'stock_status' => 'stock_status', 'weight' => 'weight', 'length' => 'length', 'width' => 'width', 'height' => 'height', 'shipping_class' => 'shipping_class', 'global_unique_id' => 'global_unique_id' );
+		foreach ( $map as $key => $setter ) {
+			$excluded_key = in_array( $key, array( 'regular_price', 'sale_price' ), true ) ? 'regular_price' : $key;
+			if ( in_array( $excluded_key, $excluded, true ) || ( in_array( $key, array( 'date_on_sale_from', 'date_on_sale_to' ), true ) && in_array( 'sale_price_dates', $excluded, true ) ) || ( in_array( $key, array( 'manage_stock', 'stock_quantity', 'backorders', 'low_stock_amount', 'stock_status' ), true ) && in_array( 'stock', $excluded, true ) ) || ( in_array( $key, array( 'length', 'width', 'height' ), true ) && in_array( 'dimensions', $excluded, true ) ) ) continue;
+			$method = 'set_' . $setter;
+			if ( is_callable( array( $destination, $method ) ) ) $destination->$method( $data[ $key ] );
+		}
+		if ( ! in_array( 'date', $excluded, true ) ) {
+			if ( $data['date_created'] ) $destination->set_date_created( $data['date_created'] );
+			if ( $data['date_modified'] ) $destination->set_date_modified( $data['date_modified'] );
+		}
+		$is_variation = 'variation' === $data['type'];
+		if ( $is_variation ) {
+			$parent = wc_get_product( $destination->get_parent_id() );
+			$variation_attributes = $this->filter_wpmu_variation_attributes( $data['variation_attributes'], $parent );
+			$destination->set_attributes( $variation_attributes );
+		}
+		foreach ( array( 'categories' => array( 'product_cat', 'category_ids' ), 'tags' => array( 'product_tag', 'tag_ids' ) ) as $key => $taxonomy_data ) {
+			$taxonomy = $taxonomy_data[0];
+			if ( in_array( $taxonomy_data[1], $excluded, true ) ) continue;
+			$ids = array();
+			foreach ( $data[ $key ] as $term_data ) {
+				$term = get_term_by( 'slug', $term_data['slug'], $taxonomy );
+				if ( ! $term ) { $created = wp_insert_term( $term_data['name'], $taxonomy, array( 'slug' => $term_data['slug'] ) ); if ( ! is_wp_error( $created ) ) $term = get_term( $created['term_id'], $taxonomy ); }
+				if ( $term && ! is_wp_error( $term ) ) $ids[] = (int) $term->term_id;
+			}
+			if ( 'categories' === $key ) $destination->set_category_ids( $ids ); else $destination->set_tag_ids( $ids );
+		}
+		if ( ! empty( $data['image_data'] ) ) { $image_id = $this->copy_wpmu_image( $data['image_data'] ); if ( $image_id ) $destination->set_image_id( $image_id ); }
+		$gallery = array(); foreach ( (array) $data['gallery_images'] as $image_data ) { $image_id = $this->copy_wpmu_image( $image_data ); if ( $image_id ) $gallery[] = $image_id; }
+		if ( ! in_array( 'gallery_image_ids', $excluded, true ) ) $destination->set_gallery_image_ids( $gallery );
+		if ( ! $is_variation && ! in_array( 'attributes', $excluded, true ) ) {
+			$attributes = array();
+			foreach ( $data['attributes'] as $attribute_data ) {
+				$attribute = new WC_Product_Attribute();
+				$name = $attribute_data['name'];
+				$attribute->set_name( $name );
+				$attribute->set_position( $attribute_data['position'] );
+				$attribute->set_visible( $attribute_data['visible'] );
+				$attribute->set_variation( $attribute_data['variation'] );
+				if ( $attribute_data['taxonomy'] ) {
+					$attribute_id = wc_attribute_taxonomy_id_by_name( $name );
+					// Reuse destination global attributes only; do not create missing ones.
+					if ( ! $attribute_id ) continue;
+					$attribute->set_id( $attribute_id );
+					$taxonomy = wc_attribute_taxonomy_name( wc_attribute_taxonomy_slug( $name ) );
+					if ( ! taxonomy_exists( $taxonomy ) ) {
+						register_taxonomy( $taxonomy, array( 'product' ), array( 'hierarchical' => false, 'show_ui' => false, 'query_var' => true, 'rewrite' => false ) );
+					}
+					$option_ids = array();
+					foreach ( $attribute_data['options'] as $option ) {
+						$term = get_term_by( 'slug', $option['slug'], $taxonomy );
+						if ( ! $term ) {
+							$created = wp_insert_term( $option['name'], $taxonomy, array( 'slug' => $option['slug'] ) );
+							if ( ! is_wp_error( $created ) ) {
+								$term = get_term( $created['term_id'], $taxonomy );
+							} elseif ( 'term_exists' === $created->get_error_code() ) {
+								$existing_term_id = $created->get_error_data( 'term_exists' );
+								if ( $existing_term_id ) $term = get_term( $existing_term_id, $taxonomy );
+							}
+						}
+						if ( $term && ! is_wp_error( $term ) ) $option_ids[] = (int) $term->term_id;
+					}
+					$attribute->set_options( $option_ids );
+				} else {
+					$attribute->set_options( $attribute_data['options'] );
+				}
+				$attributes[] = $attribute;
+			}
+			$destination->set_attributes( $attributes );
+		}
+		if ( ! $is_variation && ! in_array( 'default_attributes', $excluded, true ) ) $destination->set_default_attributes( $data['default_attributes'] );
+	}
+
+	private function filter_wpmu_variation_attributes( $variation_attributes, $parent ) {
+		if ( ! $parent || ! $parent->is_type( 'variable' ) ) return array();
+		$parent_attribute_names = array();
+		foreach ( $parent->get_attributes() as $attribute ) {
+			$name = $attribute->get_name();
+			$key = $attribute->is_taxonomy() ? wc_sanitize_taxonomy_name( $name ) : sanitize_title( $name );
+			$parent_attribute_names[ $key ] = true;
+		}
+		$filtered = array();
+		foreach ( (array) $variation_attributes as $name => $value ) {
+			$name = preg_replace( '/^attribute_/', '', $name );
+			$key = 0 === strpos( $name, 'pa_' ) ? wc_sanitize_taxonomy_name( $name ) : sanitize_title( $name );
+			if ( isset( $parent_attribute_names[ $key ] ) ) $filtered[ $key ] = $value;
+		}
+		return $filtered;
+	}
+
+	private function sync_wpmu_product_brands( $product_id, $brands, $excluded ) {
+		if ( in_array( 'brand_ids', $excluded, true ) || ! taxonomy_exists( 'product_brand' ) ) return;
+		$term_ids = array();
+		foreach ( (array) $brands as $brand_data ) {
+			$brand = get_term_by( 'slug', $brand_data['slug'], 'product_brand' );
+			if ( ! $brand ) {
+				$created = wp_insert_term( $brand_data['name'], 'product_brand', array( 'slug' => $brand_data['slug'] ) );
+				if ( ! is_wp_error( $created ) ) {
+					$brand = get_term( $created['term_id'], 'product_brand' );
+				} elseif ( 'term_exists' === $created->get_error_code() ) {
+					$existing_term_id = $created->get_error_data( 'term_exists' );
+					if ( $existing_term_id ) $brand = get_term( $existing_term_id, 'product_brand' );
+				}
+			}
+			if ( $brand && ! is_wp_error( $brand ) ) $term_ids[] = (int) $brand->term_id;
+		}
+		wp_set_object_terms( $product_id, $term_ids, 'product_brand', false );
+	}
+
+	/** Capture source attachment details before switching to the destination site. */
+	private function prepare_wpmu_attachment_data( $attachment_id ) {
+		$url = wp_get_attachment_url( $attachment_id );
+		$path = get_attached_file( $attachment_id );
+		$attachment = get_post( $attachment_id );
+		if ( ! $url || ! $path || ! $attachment || ! is_file( $path ) ) return false;
+		$source_url = get_post_meta( $attachment_id, '_source_url', true );
+		if ( ! $source_url ) {
+			$source_url = $url;
+			add_post_meta( $attachment_id, '_source_url', $source_url, true );
+		}
+		return array(
+			'url' => $url,
+			'path' => $path,
+			'source_url' => $source_url,
+			'mime_type' => $attachment->post_mime_type,
+			'title' => $attachment->post_title,
+			'caption' => $attachment->post_excerpt,
+			'description' => $attachment->post_content,
+			'alt' => get_post_meta( $attachment_id, '_wp_attachment_image_alt', true ),
+		);
+	}
+
+	/** Copy a network image once, identified by its canonical source URL. */
+	private function copy_wpmu_image( $image ) {
+		if ( empty( $image['url'] ) || empty( $image['path'] ) || empty( $image['source_url'] ) || ! is_file( $image['path'] ) ) return 0;
+		global $wpdb;
+		$upload_dir = wp_upload_dir();
+		$legacy_file = str_replace( trailingslashit( $upload_dir['url'] ), '', $image['source_url'] );
+		$existing_id = $wpdb->get_var(
+			$wpdb->prepare(
+				"SELECT p.ID FROM {$wpdb->posts} AS p INNER JOIN {$wpdb->postmeta} AS m ON p.ID = m.post_id WHERE p.post_type = 'attachment' AND ((m.meta_key = '_source_url' AND m.meta_value = %s) OR (m.meta_key = '_wp_attached_file' AND m.meta_value = %s)) LIMIT 1",
+				$image['source_url'],
+				$legacy_file
+			)
+		);
+		if ( $existing_id ) return (int) $existing_id;
+
+		$filename = wp_unique_filename( $upload_dir['path'], basename( $image['path'] ) );
+		$destination_path = trailingslashit( $upload_dir['path'] ) . $filename;
+		if ( ! @copy( $image['path'], $destination_path ) ) return 0;
+		$attachment_id = wp_insert_attachment(
+			array(
+				'guid' => trailingslashit( $upload_dir['url'] ) . $filename,
+				'post_mime_type' => $image['mime_type'],
+				'post_title' => $image['title'],
+				'post_excerpt' => $image['caption'],
+				'post_content' => $image['description'],
+				'post_status' => 'inherit',
+			),
+			$destination_path
+		);
+		if ( is_wp_error( $attachment_id ) ) {
+			wp_delete_file( $destination_path );
+			return 0;
+		}
+		update_post_meta( $attachment_id, '_source_url', $image['source_url'] );
+		if ( ! empty( $image['alt'] ) ) update_post_meta( $attachment_id, '_wp_attachment_image_alt', $image['alt'] );
+		require_once ABSPATH . 'wp-admin/includes/image.php';
+		wp_update_attachment_metadata( $attachment_id, wp_generate_attachment_metadata( $attachment_id, $destination_path ) );
+		return (int) $attachment_id;
+	}
+
+	private function sync_wpmu_variations( $parent, $variations, $excluded ) {
+		foreach ( $variations as $data ) {
+			$matches = wc_get_products( array( 'sku' => $data['sku'], 'type' => 'variation', 'limit' => 1, 'return' => 'objects' ) );
+			$variation = $matches ? $matches[0] : new WC_Product_Variation();
+			$variation->set_parent_id( $parent->get_id() );
+			$this->apply_wpmu_product_data( $variation, $data, $excluded );
+			$variation->save();
+		}
+		WC_Product_Variable::sync( $parent->get_id() );
+	}
+
+	private function delete_synced_product_wpmu( $product, $store ) {
+		if ( empty( $store['blog_id'] ) ) return;
+		$switched = switch_to_blog( (int) $store['blog_id'] );
+		try {
+			$matches = wc_get_products( array( 'sku' => $product->get_sku(), 'limit' => 1, 'return' => 'objects' ) );
+			if ( $matches ) $matches[0]->delete( true );
+		} finally { if ( $switched ) restore_current_blog(); }
+	}
+
+	private function get_wpmu_linked_skus( $source, $excluded ) {
+		$linked = array();
+		foreach ( array( 'upsell_ids' => 'get_upsell_ids', 'cross_sell_ids' => 'get_cross_sell_ids' ) as $field => $getter ) {
+			if ( in_array( $field, $excluded, true ) ) continue;
+			foreach ( $source->$getter() as $source_id ) { $product = wc_get_product( $source_id ); if ( $product && $product->get_sku() ) $linked[ $field ][] = $product->get_sku(); }
+		}
+		if ( 'grouped' === $source->get_type() ) {
+			foreach ( $source->get_children() as $source_id ) { $product = wc_get_product( $source_id ); if ( $product && $product->get_sku() ) $linked['grouped_products'][] = $product->get_sku(); }
+		}
+		return $linked;
+	}
+
+	private function sync_wpmu_linked_products( $destination, $linked_skus, $excluded ) {
+		foreach ( array( 'upsell_ids', 'cross_sell_ids', 'grouped_products' ) as $field ) {
+			if ( ! isset( $linked_skus[ $field ] ) || ( 'grouped_products' !== $field && in_array( $field, $excluded, true ) ) ) continue;
+			$ids = array();
+			foreach ( $linked_skus[ $field ] as $sku ) {
+				$matches = wc_get_products( array( 'sku' => $sku, 'limit' => 1, 'return' => 'ids' ) );
+				if ( $matches ) $ids[] = (int) $matches[0];
+			}
+			$setter = 'set_' . ( 'grouped_products' === $field ? 'children' : $field );
+			if ( is_callable( array( $destination, $setter ) ) ) $destination->$setter( $ids );
+		}
+		$destination->save();
 	}
 
 	public function is_synced_product( $product, $store, $woocommerce ) {

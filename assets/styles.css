@@ -7,6 +7,14 @@
     max-width:325px;
 }
 
+.psfw-network-store .select2-container {
+    width: 100% !important;
+}
+
+.psfw-network-store .select2-selection--single {
+    min-height: 36px;
+}
+
 .psfw-add-store div .form-field:first-child{
     margin-top:0;
 }
